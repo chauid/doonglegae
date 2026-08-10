@@ -1,7 +1,16 @@
 import { absMaxPoint, type Point2d } from './points';
+import pointPresets from './presets/point.json';
+import textPresets from './presets/text.json';
 
 export const SPIRAL_TYPES = ['archimedean', 'logarithmic', 'fermat', 'hyperbolic', 'lituus', 'theodorus', 'fibonacci'] as const;
 export type SpiralType = (typeof SPIRAL_TYPES)[number];
+
+/**
+ * 슬라이더 프리셋. 값은 src/libs/presets/*.json 에 있다.
+ * Record<SpiralType, InputOptions>로 받으므로 JSON에 나선이 빠지거나 필드가 모자라면 컴파일이 실패한다.
+ */
+const POINT_PRESETS: Record<SpiralType, InputOptions> = pointPresets;
+const TEXT_PRESETS: Record<SpiralType, InputOptions> = textPresets;
 
 type SpiralParams = {
   mode: 'text' | 'point';
@@ -44,6 +53,213 @@ export type OptionDescription = {
   theta: string;
   thetaStep: string;
 };
+
+/**
+ * 극좌표 나선을 호길이(arc length) 기준으로 샘플링하기 위한 곡선 정의.
+ * r(θ)와 그 도함수 r'(θ)를 알면 속도 √(r² + r'²)를 구할 수 있고,
+ * 이를 이용해 글자를 일정한 간격으로 배치할 수 있다.
+ */
+type PolarCurve = {
+  r: (theta: number) => number;
+  dr: (theta: number) => number;
+  /** θ가 이 값 이하로 내려가면 정의역을 벗어나는 곡선(fermat, hyperbolic, lituus)에 지정한다. */
+  thetaMin?: number;
+};
+
+/** 좌표 수집에 필요한 최소 옵션. 각 나선 파라미터 타입이 구조적으로 이 형태를 만족한다. */
+type CollectParams = {
+  mode: 'text' | 'point';
+  n: number;
+  textYWidth: number;
+};
+
+/** thetaStep은 각도 증분이 아니라 글자 사이 호길이 간격이므로 모든 나선이 같은 설명을 쓴다. */
+const SPACING_DESCRIPTION = '텍스트 간격, 읽는 방향(음수: 시계방향, 양수: 반시계방향)';
+
+/** 한 번의 호길이 전진을 몇 개의 RK4 부분 스텝으로 나눌지. 클수록 정확하지만 느리다. */
+const ARC_SUBSTEPS = 16;
+/** 속도가 이보다 작으면 사실상 정지한 것으로 보고 전진을 멈춘다(0 나눗셈 방지). */
+const MIN_ARC_SPEED = 1e-9;
+/** 정의역 경계에서 특이점을 피하기 위해 띄우는 최소 간격. */
+const THETA_DOMAIN_EPSILON = 1e-6;
+/** 이산 나선의 폴리라인을 생성할 최대 꼭짓점 수(무한 루프 방지). */
+const MAX_POLYLINE_VERTICES = 100000;
+/** 연속으로 이만큼 중복 좌표가 나오면 중복을 그대로 받아들여 진행을 보장한다. */
+const DUPLICATE_LIMIT = 10;
+/** 중복 제거를 위해 원본 글자 수의 최대 몇 배까지 재시도할지. */
+const EXPANSION_LIMIT = 10;
+
+/** 극좌표 곡선의 호길이 속도 ds/dθ = √(r² + r'²). */
+function polarArcSpeed(curve: PolarCurve, theta: number): number {
+  const r = curve.r(theta);
+  const dr = curve.dr(theta);
+  const speed = Math.sqrt(r * r + dr * dr);
+  return Number.isFinite(speed) ? speed : Infinity;
+}
+
+/** θ를 곡선의 정의역 안으로 밀어 넣는다. */
+function clampTheta(curve: PolarCurve, theta: number): number {
+  if (curve.thetaMin === undefined) {
+    return theta;
+  }
+  const lowerBound = curve.thetaMin + THETA_DOMAIN_EPSILON;
+  return theta < lowerBound ? lowerBound : theta;
+}
+
+/**
+ * dθ/ds = 1 / √(r² + r'²) 를 4차 룽게-쿠타로 적분해 호길이 ds 만큼 전진한 θ를 구한다.
+ * 각도 등간격이 아니라 호길이 등간격이므로 글자 사이 실제 거리가 일정해진다.
+ */
+function advanceThetaByArcLength(curve: PolarCurve, theta: number, ds: number): number {
+  const stepSize = ds / ARC_SUBSTEPS;
+  const slope = (value: number) => {
+    const speed = polarArcSpeed(curve, clampTheta(curve, value));
+    return speed > MIN_ARC_SPEED && Number.isFinite(speed) ? 1 / speed : 0;
+  };
+
+  let next = theta;
+  for (let i = 0; i < ARC_SUBSTEPS; i++) {
+    const k1 = slope(next);
+    const k2 = slope(next + (stepSize / 2) * k1);
+    const k3 = slope(next + (stepSize / 2) * k2);
+    const k4 = slope(next + stepSize * k3);
+    next = clampTheta(curve, next + (stepSize / 6) * (k1 + 2 * k2 + 2 * k3 + k4));
+  }
+  return next;
+}
+
+/**
+ * 극좌표 곡선 위를 일정한 호길이 간격으로 걸어가며 좌표를 하나씩 내놓는 함수를 만든다.
+ * θ는 항상 증가 방향으로 진행한다. 네 나선 모두 이 방향의 유효 호길이가 훨씬 길기 때문이다.
+ * spacing의 부호는 회전 방향에만 쓰인다. 음수면 x축 대칭으로 뒤집어 시계 방향 나선이 된다.
+ */
+function createPolarWalker(curve: PolarCurve, thetaStart: number, spacing: number): () => Point2d {
+  const step = Math.abs(spacing);
+  const rotation = spacing < 0 ? -1 : 1;
+  let theta = clampTheta(curve, thetaStart);
+
+  return () => {
+    const r = curve.r(theta);
+    const point = { x: r * Math.cos(theta), y: rotation * r * Math.sin(theta) };
+    theta = advanceThetaByArcLength(curve, theta, step);
+    return point;
+  };
+}
+
+/**
+ * 이산 작도(theodorus, fibonacci)처럼 r(θ) 수식이 없는 곡선용.
+ * 꼭짓점을 필요한 만큼만 지연 생성하면서, 주어진 누적 호길이 위치를 선형 보간해 돌려준다.
+ */
+function createPolylineWalker(nextVertex: () => Point2d, maxVertices: number): (distance: number) => Point2d {
+  const vertices: Point2d[] = [nextVertex()];
+  const cumulative: number[] = [0];
+  let exhausted = false;
+  let cursor = 0;
+
+  const extendTo = (distance: number) => {
+    while (!exhausted && cumulative[cumulative.length - 1] < distance && vertices.length < maxVertices) {
+      const previous = vertices[vertices.length - 1];
+      const current = nextVertex();
+      if (!Number.isFinite(current.x) || !Number.isFinite(current.y)) {
+        exhausted = true;
+        break;
+      }
+      cumulative.push(cumulative[cumulative.length - 1] + Math.hypot(current.x - previous.x, current.y - previous.y));
+      vertices.push(current);
+    }
+  };
+
+  return (distance: number) => {
+    extendTo(distance);
+    const total = cumulative[cumulative.length - 1];
+    if (!(distance < total)) {
+      return vertices[vertices.length - 1];
+    }
+    if (distance < cumulative[cursor]) {
+      cursor = 0;
+    }
+    while (cursor + 2 < cumulative.length && cumulative[cursor + 1] <= distance) {
+      cursor++;
+    }
+    const segmentLength = cumulative[cursor + 1] - cumulative[cursor];
+    const ratio = segmentLength > 0 ? (distance - cumulative[cursor]) / segmentLength : 0;
+    return {
+      x: vertices[cursor].x + (vertices[cursor + 1].x - vertices[cursor].x) * ratio,
+      y: vertices[cursor].y + (vertices[cursor + 1].y - vertices[cursor].y) * ratio,
+    };
+  };
+}
+
+/** 이산 작도 나선을 일정 호길이 간격으로 재샘플링하는 함수를 만든다. */
+function createResampledWalker(nextVertex: () => Point2d, spacing: number): () => Point2d {
+  const walk = createPolylineWalker(nextVertex, MAX_POLYLINE_VERTICES);
+  const step = Math.abs(spacing);
+  const direction = spacing < 0 ? -1 : 1;
+  let travelled = 0;
+
+  return () => {
+    const point = walk(travelled);
+    travelled += step;
+    return { x: point.x, y: direction * point.y };
+  };
+}
+
+/**
+ * 좌표 생성기에서 n개의 좌표를 모은다.
+ * point 모드는 실수 좌표를 그대로, text 모드는 반올림 후 중복 좌표를 건너뛴다.
+ * 반드시 정확히 n개를 반환한다.
+ */
+function collectPoints(next: () => Point2d, params: CollectParams): Point2d[] {
+  const points: Point2d[] = [];
+  if (!Number.isFinite(params.n) || params.n <= 0) {
+    return points;
+  }
+
+  if (params.mode === 'point') {
+    for (let i = 0; i < params.n; i++) {
+      points.push(next());
+    }
+    return points;
+  }
+
+  const yScale = params.textYWidth > 0 ? params.textYWidth : 1;
+  const maxAttempts = params.n * EXPANSION_LIMIT;
+  let attempts = 0;
+  let duplicated = 0;
+  let previous: Point2d | null = null;
+
+  while (points.length < params.n) {
+    if (attempts >= maxAttempts) {
+      // 중복이 과도하게 발생하면 남은 글자를 마지막 좌표에 몰아넣고 종료한다.
+      const filler = previous ?? { x: 0, y: 0 };
+      while (points.length < params.n) {
+        points.push({ x: filler.x, y: filler.y });
+      }
+      break;
+    }
+    attempts++;
+
+    const raw = next();
+    const rounded = { x: Math.round(raw.x), y: Math.round(raw.y / yScale) };
+    const isInvalid = !Number.isFinite(rounded.x) || !Number.isFinite(rounded.y);
+    const isDuplicate = previous !== null && rounded.x === previous.x && rounded.y === previous.y;
+
+    if (isInvalid || isDuplicate) {
+      duplicated++;
+      if (duplicated > DUPLICATE_LIMIT && previous !== null) {
+        points.push({ x: previous.x, y: previous.y });
+        duplicated = 0;
+      }
+      continue;
+    }
+
+    previous = rounded;
+    duplicated = 0;
+    points.push(rounded);
+  }
+
+  return points;
+}
 
 type SampleArchimedeanSpiralParams = {
   mode: 'text' | 'point';
@@ -215,55 +431,17 @@ type LogarithmicSpiralParams = {
   textYWidth: number;
 };
 
+/** 로그 나선 r = a·e^(bθ). thetaStep은 각도가 아니라 호길이 간격이다. */
 export function LogarithmicSpiral(params: LogarithmicSpiralParams): Point2d[] {
-  const points: Point2d[] = [];
-  let x = 0;
-  let y = 0;
-  let r = 0;
-  let angle = 0;
+  if (!params.a || !params.thetaStep || !params.n) {
+    return [];
+  }
 
-  if (params.mode === 'point') {
-    for (let i = 0; i < params.n; i++) {
-      angle = params.theta + i * params.thetaStep;
-      r = params.a * Math.exp(params.b * angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      points.push({ x, y });
-    }
-  }
-  if (params.mode === 'text') {
-    const limitN = params.n * 10;
-    let moddedN = params.n;
-    let moddedCounter = 0;
-    let prevX = NaN;
-    let prevY = NaN;
-    for (let i = 0; i < moddedN; i++) {
-      if (i > limitN) {
-        for (let j = i; j < moddedN; j++) {
-          points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        }
-        break;
-      }
-      if (moddedCounter > 10) {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        moddedCounter = 0;
-        continue;
-      }
-      angle = params.theta + i * params.thetaStep;
-      r = params.a * Math.exp(params.b * angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      if (Math.round(x) === Math.round(prevX) && Math.round(y / params.textYWidth) === Math.round(prevY / 4)) {
-        moddedN++;
-        moddedCounter++;
-        continue;
-      }
-      prevX = x;
-      prevY = y;
-      points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-    }
-  }
-  return points;
+  const curve: PolarCurve = {
+    r: (theta) => params.a * Math.exp(params.b * theta),
+    dr: (theta) => params.a * params.b * Math.exp(params.b * theta),
+  };
+  return collectPoints(createPolarWalker(curve, params.theta, params.thetaStep), params);
 }
 
 type FermatSpiralParams = {
@@ -275,55 +453,18 @@ type FermatSpiralParams = {
   textYWidth: number;
 };
 
+/** 페르마 나선 r = a√θ. θ ≥ 0 에서만 정의된다. */
 export function FermatSpiral(params: FermatSpiralParams): Point2d[] {
-  const points: Point2d[] = [];
-  let x = 0;
-  let y = 0;
-  let r = 0;
-  let angle = 0;
+  if (!params.a || !params.thetaStep || !params.n) {
+    return [];
+  }
 
-  if (params.mode === 'point') {
-    for (let i = 0; i < params.n; i++) {
-      angle = params.theta + i * params.thetaStep;
-      r = params.a * Math.sqrt(angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      points.push({ x, y });
-    }
-  }
-  if (params.mode === 'text') {
-    const limitN = params.n * 10;
-    let moddedN = params.n;
-    let moddedCounter = 0;
-    let prevX = NaN;
-    let prevY = NaN;
-    for (let i = 0; i < moddedN; i++) {
-      if (i > limitN) {
-        for (let j = i; j < moddedN; j++) {
-          points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        }
-        break;
-      }
-      if (moddedCounter > 10) {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        moddedCounter = 0;
-        continue;
-      }
-      angle = params.theta + i * params.thetaStep;
-      r = params.a * Math.sqrt(angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      if (Math.round(x) === Math.round(prevX) && Math.round(y / params.textYWidth) === Math.round(prevY / 4)) {
-        moddedN++;
-        moddedCounter++;
-        continue;
-      }
-      prevX = x;
-      prevY = y;
-      points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-    }
-  }
-  return points;
+  const curve: PolarCurve = {
+    r: (theta) => params.a * Math.sqrt(theta),
+    dr: (theta) => params.a / (2 * Math.sqrt(theta)),
+    thetaMin: 0,
+  };
+  return collectPoints(createPolarWalker(curve, params.theta, params.thetaStep), params);
 }
 
 type HyperbolicSpiralParams = {
@@ -335,58 +476,18 @@ type HyperbolicSpiralParams = {
   textYWidth: number;
 };
 
+/** 쌍곡 나선 r = a/θ. θ가 커질수록 중심으로 말려 들어간다. */
 export function HyperbolicSpiral(params: HyperbolicSpiralParams): Point2d[] {
-  const points: Point2d[] = [];
   if (!params.a || !params.theta || !params.thetaStep || !params.n) {
-    return points;
+    return [];
   }
 
-  let x = 0;
-  let y = 0;
-  let r = 0;
-  let angle = 0;
-  if (params.mode === 'point') {
-    for (let i = 0; i < params.n; i++) {
-      angle = params.theta + i * params.thetaStep;
-      r = params.a / angle;
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      points.push({ x, y });
-    }
-  }
-  if (params.mode === 'text') {
-    const limitN = params.n * 10;
-    let moddedN = params.n;
-    let moddedCounter = 0;
-    let prevX = NaN;
-    let prevY = NaN;
-    for (let i = 0; i < moddedN; i++) {
-      if (i > limitN) {
-        for (let j = i; j < moddedN; j++) {
-          points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        }
-        break;
-      }
-      if (moddedCounter > 10) {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        moddedCounter = 0;
-        continue;
-      }
-      angle = params.theta + i * params.thetaStep;
-      r = params.a / angle;
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      if (Math.round(x) === Math.round(prevX) && Math.round(y / params.textYWidth) === Math.round(prevY / 4)) {
-        moddedN++;
-        moddedCounter++;
-        continue;
-      }
-      prevX = x;
-      prevY = y;
-      points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-    }
-  }
-  return points;
+  const curve: PolarCurve = {
+    r: (theta) => params.a / theta,
+    dr: (theta) => -params.a / (theta * theta),
+    thetaMin: 0,
+  };
+  return collectPoints(createPolarWalker(curve, params.theta, params.thetaStep), params);
 }
 
 type LituusSpiralParams = {
@@ -398,154 +499,86 @@ type LituusSpiralParams = {
   textYWidth: number;
 };
 
+/** 리투스 나선 r = a/√θ. θ가 커질수록 중심으로 말려 들어간다. */
 export function LituusSpiral(params: LituusSpiralParams): Point2d[] {
-  const points: Point2d[] = [];
   if (!params.a || !params.theta || !params.thetaStep || !params.n) {
-    return points;
+    return [];
   }
 
-  let x = 0;
-  let y = 0;
-  let r = 0;
-  let angle = 0;
-  if (params.mode === 'point') {
-    for (let i = 0; i < params.n; i++) {
-      angle = params.theta + i * params.thetaStep;
-      r = params.a / Math.sqrt(angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      points.push({ x, y });
-    }
-  }
-  if (params.mode === 'text') {
-    const limitN = params.n * 10;
-    let moddedN = params.n;
-    let moddedCounter = 0;
-    let prevX = NaN;
-    let prevY = NaN;
-    for (let i = 0; i < moddedN; i++) {
-      if (i > limitN) {
-        for (let j = i; j < moddedN; j++) {
-          points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        }
-        break;
-      }
-      if (moddedCounter > 10) {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        moddedCounter = 0;
-        continue;
-      }
-      angle = params.theta + i * params.thetaStep;
-      r = params.a / Math.sqrt(angle);
-      x = r * Math.cos(angle);
-      y = r * Math.sin(angle);
-      if (Math.round(x) === Math.round(prevX) && Math.round(y / params.textYWidth) === Math.round(prevY / 4)) {
-        moddedN++;
-        moddedCounter++;
-        continue;
-      }
-      if (Number.isNaN(x) || Number.isNaN(y)) {
-        if (Number.isNaN(prevX) || Number.isNaN(prevY)) {
-          moddedN++;
-          moddedCounter++;
-          continue;
-        } else {
-          points.push({ x: Math.round(prevX), y: Math.round(prevY / 4) });
-        }
-      } else {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        prevX = x;
-        prevY = y;
-      }
-    }
-  }
-  return points;
+  const curve: PolarCurve = {
+    r: (theta) => params.a / Math.sqrt(theta),
+    dr: (theta) => -params.a / (2 * theta * Math.sqrt(theta)),
+    thetaMin: 0,
+  };
+  return collectPoints(createPolarWalker(curve, params.theta, params.thetaStep), params);
 }
 
 type SpiralOfTheodorusParams = {
   mode: 'text' | 'point';
+  thetaStep: number;
   n: number;
   textYWidth: number;
 };
 
-export function SpiralOfTheodorus(params: SpiralOfTheodorusParams): Point2d[] {
-  const points: Point2d[] = [];
-  if (!params.n) {
-    return points;
-  }
-
+/** 테오도로스 나선의 작도 꼭짓점을 순서대로 내놓는 생성기. */
+function createTheodorusVertexSource(): () => Point2d {
+  let index = 0;
+  let angle = 0;
   let x = 0;
   let y = 0;
-  let angle = 0;
-  if (params.mode === 'point') {
-    for (let i = 1; i <= params.n; i++) {
-      angle += Math.atan(1 / Math.sqrt(i));
-      x += Math.cos(angle) * Math.sqrt(i);
-      y += Math.sin(angle) * Math.sqrt(i);
-      points.push({ x, y });
-    }
+
+  return () => {
+    index++;
+    angle += Math.atan(1 / Math.sqrt(index));
+    x += Math.cos(angle) * Math.sqrt(index);
+    y += Math.sin(angle) * Math.sqrt(index);
+    return { x, y };
+  };
+}
+
+/**
+ * 테오도로스 나선. r(θ) 수식이 없는 이산 작도이므로
+ * 작도 결과를 폴리라인으로 보고 등호길이 지점을 선형 보간해 재샘플링한다.
+ */
+export function SpiralOfTheodorus(params: SpiralOfTheodorusParams): Point2d[] {
+  if (!params.thetaStep || !params.n) {
+    return [];
   }
-  if (params.mode === 'text') {
-    const limitN = params.n * 10;
-    let moddedN = params.n;
-    let moddedCounter = 0;
-    let prevX = NaN;
-    let prevY = NaN;
-    for (let i = 1; i <= moddedN; i++) {
-      if (i > limitN) {
-        for (let j = i; j < moddedN; j++) {
-          points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        }
-        break;
-      }
-      if (moddedCounter > 10) {
-        points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-        moddedCounter = 0;
-        continue;
-      }
-      angle += Math.atan(1 / Math.sqrt(i));
-      x += Math.cos(angle) * Math.sqrt(i);
-      y += Math.sin(angle) * Math.sqrt(i);
-      if (Math.round(x) === Math.round(prevX) && Math.round(y / params.textYWidth) === Math.round(prevY / 4)) {
-        moddedN++;
-        moddedCounter++;
-        continue;
-      }
-      prevX = x;
-      prevY = y;
-      points.push({ x: Math.round(x), y: Math.round(y / params.textYWidth) });
-    }
-  }
-  return points;
+  return collectPoints(createResampledWalker(createTheodorusVertexSource(), params.thetaStep), params);
 }
 
 type FibonacciSpiralParams = {
   mode: 'text' | 'point';
+  thetaStep: number;
   n: number;
   textYWidth: number;
 };
 
-export function FibonacciSpiral(params: FibonacciSpiralParams): Point2d[] {
-  const points: Point2d[] = [];
-  if (!params.n) {
-    return points;
-  }
-
-  let a = 0;
-  let b = 1;
+/** 피보나치 사각형 작도의 꼭짓점을 순서대로 내놓는 생성기. */
+function createFibonacciVertexSource(): () => Point2d {
+  let previous = 0;
+  let current = 1;
+  let angle = 0;
   let x = 0;
   let y = 0;
-  let angle = 0;
-  for (let i = 0; i < params.n; i++) {
-    const temp = a;
-    a = b;
-    b = temp + b;
+
+  return () => {
+    const temp = previous;
+    previous = current;
+    current = temp + current;
     angle += Math.PI / 2;
-    x += b * Math.cos(angle);
-    y += b * Math.sin(angle);
-    points.push({ x, y });
+    x += current * Math.cos(angle);
+    y += current * Math.sin(angle);
+    return { x, y };
+  };
+}
+
+/** 피보나치 나선. 테오도로스와 같은 이유로 폴리라인 재샘플링을 사용한다. */
+export function FibonacciSpiral(params: FibonacciSpiralParams): Point2d[] {
+  if (!params.thetaStep || !params.n) {
+    return [];
   }
-  return points;
+  return collectPoints(createResampledWalker(createFibonacciVertexSource(), params.thetaStep), params);
 }
 
 export function getRequiredOpions(spiralType: SpiralType): string[] {
@@ -560,7 +593,7 @@ export function getRequiredOpions(spiralType: SpiralType): string[] {
       return ['a', 'theta', 'thetaStep', 'n'];
     case 'theodorus':
     case 'fibonacci':
-      return ['n'];
+      return ['thetaStep', 'n'];
     default:
       return ['a', 'b', 'theta', 'thetaStep', 'n'];
   }
@@ -689,398 +722,9 @@ export function transformTextToSpiral(text: string, spiralType: SpiralType, opti
 }
 
 export function getPresetOptions(spiralType: SpiralType, mode: 'point' | 'text'): InputOptions {
-  if (mode === 'point') {
-    switch (spiralType) {
-      case 'archimedean':
-        return {
-          a: 0.5,
-          aStep: 0.1,
-          maxA: 100,
-          minA: -100,
-          b: 2.5,
-          bStep: 0.1,
-          maxB: 100,
-          minB: -100,
-          initTheta: 0,
-          initThetaStep: 0,
-          minInitTheta: 0,
-          maxInitTheta: 0,
-          thetaStep: 3,
-          thetaStepStep: 0.01,
-          maxThetaStep: 50,
-          minThetaStep: -50,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'logarithmic':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0.2,
-          bStep: 0.1,
-          maxB: 5,
-          minB: -5,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'fermat':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'hyperbolic':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'lituus':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 100,
-          minA: -100,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'theodorus':
-        return {
-          a: 0,
-          aStep: 0,
-          maxA: 0,
-          minA: 0,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0,
-          initThetaStep: 0,
-          maxInitTheta: 0,
-          minInitTheta: 0,
-          thetaStep: 0,
-          thetaStepStep: 0,
-          maxThetaStep: 0,
-          minThetaStep: 0,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'fibonacci':
-        return {
-          a: 0,
-          aStep: 0,
-          maxA: 0,
-          minA: 0,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0,
-          initThetaStep: 0,
-          maxInitTheta: 0,
-          minInitTheta: 0,
-          thetaStep: 0,
-          thetaStepStep: 0,
-          maxThetaStep: 0,
-          minThetaStep: 0,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      default:
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0.2,
-          bStep: 0.1,
-          maxB: 5,
-          minB: -5,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-    }
-    // if (mode === 'text')
-  } else {
-    switch (spiralType) {
-      case 'archimedean':
-        return {
-          a: 0,
-          aStep: 0.05,
-          maxA: 20,
-          minA: 0,
-          b: 1.11,
-          bStep: 0.01,
-          maxB: 10,
-          minB: -10,
-          initTheta: 0,
-          initThetaStep: 0.1,
-          minInitTheta: -100,
-          maxInitTheta: 100,
-          thetaStep: -4,
-          thetaStepStep: 0.01,
-          maxThetaStep: 20,
-          minThetaStep: -20,
-          n: 100,
-          textYWidth: 2.5,
-          textYWidthStep: 0.1,
-          maxTextYWidth: 8,
-          minTextYWidth: 0.5,
-        };
-      case 'logarithmic':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0.2,
-          bStep: 0.1,
-          maxB: 5,
-          minB: -5,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'fermat':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'hyperbolic':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'lituus':
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 100,
-          minA: -100,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'theodorus':
-        return {
-          a: 0,
-          aStep: 0,
-          maxA: 0,
-          minA: 0,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0,
-          initThetaStep: 0,
-          maxInitTheta: 0,
-          minInitTheta: 0,
-          thetaStep: 0,
-          thetaStepStep: 0,
-          maxThetaStep: 0,
-          minThetaStep: 0,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      case 'fibonacci':
-        return {
-          a: 0,
-          aStep: 0,
-          maxA: 0,
-          minA: 0,
-          b: 0,
-          bStep: 0,
-          maxB: 0,
-          minB: 0,
-          initTheta: 0,
-          initThetaStep: 0,
-          maxInitTheta: 0,
-          minInitTheta: 0,
-          thetaStep: 0,
-          thetaStepStep: 0,
-          maxThetaStep: 0,
-          minThetaStep: 0,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-      default:
-        return {
-          a: 1,
-          aStep: 0.1,
-          maxA: 10,
-          minA: -10,
-          b: 0.2,
-          bStep: 0.1,
-          maxB: 5,
-          minB: -5,
-          initTheta: 0.1,
-          initThetaStep: 0.1,
-          maxInitTheta: 10,
-          minInitTheta: -10,
-          thetaStep: 0.5,
-          thetaStepStep: 0.1,
-          maxThetaStep: 5,
-          minThetaStep: -5,
-          n: 100,
-          textYWidth: 4,
-          textYWidthStep: 1,
-          maxTextYWidth: 8,
-          minTextYWidth: 1,
-        };
-    }
-  }
+  const presets = mode === 'point' ? POINT_PRESETS : TEXT_PRESETS;
+  // 호출부가 반환값을 직접 변형하므로(+page.svelte의 handleOnChangeRange) 반드시 복사본을 준다.
+  return { ...(presets[spiralType] ?? presets.archimedean) };
 }
 
 export function getOptionDescription(spiralType: SpiralType): OptionDescription {
@@ -1093,18 +737,18 @@ export function getOptionDescription(spiralType: SpiralType): OptionDescription 
         thetaStep: '텍스트 간격, 읽는 방향(음수: 시계방향, 양수: 반시계방향)',
       };
     case 'logarithmic':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '텍스트 시작 반경', b: '나선이 벌어지는 정도', theta: '시작 각도', thetaStep: SPACING_DESCRIPTION };
     case 'fermat':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '나선 크기', b: '', theta: '시작 각도', thetaStep: SPACING_DESCRIPTION };
     case 'hyperbolic':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '나선 크기, 담을 수 있는 글자 수', b: '', theta: '시작 각도', thetaStep: SPACING_DESCRIPTION };
     case 'lituus':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '나선 크기, 담을 수 있는 글자 수', b: '', theta: '시작 각도', thetaStep: SPACING_DESCRIPTION };
     case 'theodorus':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '', b: '', theta: '', thetaStep: SPACING_DESCRIPTION };
     case 'fibonacci':
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: '', b: '', theta: '', thetaStep: SPACING_DESCRIPTION };
     default:
-      return { a: 'a', b: 'b', theta: 'initial angle', thetaStep: 'angle step' };
+      return { a: 'a', b: 'b', theta: '시작 각도', thetaStep: SPACING_DESCRIPTION };
   }
 }
